@@ -382,14 +382,42 @@
             }, [isActive, onClose]);
         };
 
-        const syncBookedSlot = async (recordId, date, time, bookedByUid) => {
-            if (!date || !time) return;
-            await bookedSlotsRef().doc(slotKey(date, time)).set({ date, time, recordId, bookedByUid: bookedByUid || null });
+        const isActiveAppointment = (r) => !!r && r.type !== 'note' && !r.archived && !!r.date && !!r.time;
+
+        const isSameSlot = (a, b) => a.date === b.date && a.time === b.time;
+
+        const slotTakenError = (record) => {
+            const err = new Error('slot-taken');
+            err.code = 'slot-taken';
+            err.record = record || null;
+            return err;
         };
 
-        const removeBookedSlot = async (date, time) => {
-            if (!date || !time) return;
-            await bookedSlotsRef().doc(slotKey(date, time)).delete().catch(() => {});
+        // Кому принадлежит слот. Внутри транзакции, до любых записей.
+        const readSlot = async (tx, date, time) => {
+            const ref = bookedSlotsRef().doc(slotKey(date, time));
+            const snap = await tx.get(ref);
+            return { ref, recordId: snap.exists ? snap.data().recordId : null };
+        };
+
+        // Действующая чужая запись, которая держит слот (для админа: клиент чужие записи не читает).
+        const readSlotHolder = async (tx, slot, record) => {
+            if (slot.recordId === null || String(slot.recordId) === String(record.id)) return null;
+            const snap = await tx.get(recordsRef().doc(String(slot.recordId)));
+            const holder = snap.exists ? snap.data() : null;
+            return isActiveAppointment(holder) && isSameSlot(holder, record) ? holder : null;
+        };
+
+        const claimSlot = (tx, slot, record) => {
+            tx.set(slot.ref, { date: record.date, time: record.time, recordId: record.id, bookedByUid: record.bookedByUid || null });
+        };
+
+        // Освобождает только свой слот; если на это время есть ещё одна запись, слот переходит к ней.
+        const releaseSlot = (tx, slot, record, records) => {
+            if (String(slot.recordId) !== String(record.id)) return;
+            const other = records.find(r => r.id !== record.id && isActiveAppointment(r) && isSameSlot(r, record));
+            if (other) claimSlot(tx, slot, other);
+            else tx.delete(slot.ref);
         };
 
         const LoginScreen = ({ onSignIn, error, loading }) => (
@@ -525,7 +553,7 @@
             );
         };
 
-        const RecordCard = ({ record, clients, isArchiveView, onEdit, onDelete, onArchive, onRestore, onAcknowledge }) => {
+        const RecordCard = ({ record, clients, isArchiveView, isDoubleBooked, onEdit, onDelete, onArchive, onRestore, onAcknowledge }) => {
             const [showActions, setShowActions] = useState(false);
             const cardRef = React.useRef(null);
             const note = isNote(record);
@@ -578,6 +606,9 @@
                                         )}
                                         <span className="truncate">{clientName}</span>
                                     </h3>
+                                    {isDoubleBooked && (
+                                        <div className="text-xs font-bold text-red-600 dark:text-red-400 mt-1">Двойная запись на это время</div>
+                                    )}
                                     {record.phone && (
                                         <div className="flex items-center text-stone-500 dark:text-stone-400 text-sm mt-1">
                                             <span className="text-bronze dark:text-gold mr-1.5"><Icons.Phone /></span>
@@ -704,6 +735,23 @@
             const [customService, setCustomService] = useState('');
             const [showSuggestions, setShowSuggestions] = useState(false);
 
+            const takenSet = useMemo(() => new Set((bookedSlots || []).map(s => slotKey(s.date, s.time))), [bookedSlots]);
+
+            const windowDays = useMemo(() => {
+                if (!isBookingWindowActive(bookingWindow)) return [];
+                return getDaysInRange(bookingWindow.startDate, bookingWindow.endDate, bookingWindow.excludedDates)
+                    .filter(d => d >= todayString);
+            }, [bookingWindow]);
+
+            const availableTimesForDate = (date) => {
+                if (!isBookingWindowActive(bookingWindow) || !date) return [];
+                const editingKey = initialData && initialData.date === date && initialData.time ? slotKey(date, initialData.time) : null;
+                return (bookingWindow.enabledSlots || []).filter(t => {
+                    const key = slotKey(date, t);
+                    return key === editingKey || !takenSet.has(key);
+                });
+            };
+
             useEffect(() => {
                 if (isOpen) {
                     if (initialData) {
@@ -721,10 +769,13 @@
                     } else {
                         setEntryType('appointment');
                         setCustomTime(false);
-                        const firstDay = isBookingWindowActive(bookingWindow)
-                            ? getDaysInRange(bookingWindow.startDate, bookingWindow.endDate, bookingWindow.excludedDates).find(d => d >= todayString)
+                        const windowOpen = isBookingWindowActive(bookingWindow);
+                        const firstDay = windowOpen
+                            ? (windowDays.find(d => availableTimesForDate(d).length) || windowDays[0])
                             : todayString;
-                        const firstTime = (bookingWindow && bookingWindow.enabledSlots && bookingWindow.enabledSlots[0]) || '09:00';
+                        const firstTime = windowOpen
+                            ? (availableTimesForDate(firstDay)[0] || '')
+                            : ((bookingWindow && bookingWindow.enabledSlots && bookingWindow.enabledSlots[0]) || '09:00');
                         setFormData({ type: 'appointment', clientName: '', phone: '', date: firstDay || todayString, time: firstTime, service: '', price: '', noteText: '', archived: false, customTime: false });
                         setSelectedPresets([]);
                         setCustomService('');
@@ -732,23 +783,6 @@
                     setShowSuggestions(false);
                 }
             }, [isOpen, initialData, bookingWindow]);
-
-            const takenSet = useMemo(() => new Set((bookedSlots || []).map(s => slotKey(s.date, s.time))), [bookedSlots]);
-
-            const windowDays = useMemo(() => {
-                if (!isBookingWindowActive(bookingWindow)) return [];
-                return getDaysInRange(bookingWindow.startDate, bookingWindow.endDate, bookingWindow.excludedDates)
-                    .filter(d => d >= todayString);
-            }, [bookingWindow]);
-
-            const availableTimesForDate = (date) => {
-                if (!isBookingWindowActive(bookingWindow) || !date) return [];
-                const editingKey = initialData && initialData.date === date && initialData.time ? slotKey(date, initialData.time) : null;
-                return (bookingWindow.enabledSlots || []).filter(t => {
-                    const key = slotKey(date, t);
-                    return key === editingKey || !takenSet.has(key);
-                });
-            };
 
             const updateService = (presets, custom) => {
                 const service = buildService(presets, custom);
@@ -894,7 +928,7 @@
                                     <select required value={formData.date} onChange={e => {
                                         const date = e.target.value;
                                         const times = availableTimesForDate(date);
-                                        setFormData(prev => ({ ...prev, date, time: times[0] || prev.time }));
+                                        setFormData(prev => ({ ...prev, date, time: times[0] || '' }));
                                     }} className="glass-input w-full px-4 py-3 rounded-xl">
                                         {windowDays.map(d => (
                                             <option key={d} value={d}>{formatDate(d)}</option>
@@ -1408,6 +1442,8 @@
             const [clients, setClients] = useState([]);
             const [bookingWindow, setBookingWindow] = useState(null);
             const [bookedSlots, setBookedSlots] = useState([]);
+            const [bookedSlotsReady, setBookedSlotsReady] = useState(false);
+            const savingRecordRef = React.useRef(false);
             const [myRecords, setMyRecords] = useState([]);
 
             const [activeTab, setActiveTab] = useState('schedule');
@@ -1544,7 +1580,7 @@
                     if (!active) return;
 
                     unsubs.push(bookingWindowRef().onSnapshot(s => setBookingWindow(s.exists ? s.data() : null)));
-                    unsubs.push(bookedSlotsRef().onSnapshot(s => setBookedSlots(s.docs.map(d => d.data()))));
+                    unsubs.push(bookedSlotsRef().onSnapshot(s => { setBookedSlots(s.docs.map(d => d.data())); setBookedSlotsReady(true); }));
 
                     if (isAdmin) {
                         unsubs.push(recordsRef().onSnapshot(s => setRecords(s.docs.map(d => d.data()))));
@@ -1578,6 +1614,32 @@
                     bookingWindowRef().update({ isOpen: false, closedAt: Date.now(), closedReason: 'expired' }).catch(console.error);
                 }
             }, [isAdmin, bookingWindow]);
+
+            // Старые записи с «Нестандартным временем» не занимали слот — занимаем его сейчас.
+            useEffect(() => {
+                if (!isAdmin || !bookedSlotsReady) return;
+                const taken = new Set(bookedSlots.map(s => slotKey(s.date, s.time)));
+                records.filter(r => isActiveAppointment(r) && r.date >= todayString && !taken.has(slotKey(r.date, r.time))).forEach(r => {
+                    db.runTransaction(async (tx) => {
+                        const slot = await readSlot(tx, r.date, r.time);
+                        const snap = await tx.get(recordsRef().doc(String(r.id)));
+                        const current = snap.exists ? snap.data() : null;
+                        if (slot.recordId !== null || !isActiveAppointment(current) || !isSameSlot(current, r)) return;
+                        claimSlot(tx, slot, current);
+                    }).catch(console.error);
+                });
+            }, [isAdmin, bookedSlotsReady, bookedSlots, records]);
+
+            const doubleBookedKeys = useMemo(() => {
+                const seen = new Set();
+                const doubles = new Set();
+                records.filter(r => isActiveAppointment(r) && r.date >= todayString).forEach(r => {
+                    const key = slotKey(r.date, r.time);
+                    if (seen.has(key)) doubles.add(key);
+                    seen.add(key);
+                });
+                return doubles;
+            }, [records]);
 
             const handleGoogleSignIn = async () => {
                 setSignInLoading(true);
@@ -1626,33 +1688,53 @@
                 }
             };
 
+            const showSaveError = async (e, date, time) => {
+                if (e.code === 'slot-taken') {
+                    const who = e.record ? ' (' + getRecordClientName(e.record, clients) + ')' : '';
+                    await showAlert(formatDate(date) + ' в ' + time + ' уже занято' + who + '. Выберите другое время.');
+                    return;
+                }
+                console.error(e);
+                await showAlert('Не удалось сохранить запись. Проверьте интернет и попробуйте ещё раз.');
+            };
+
             const handleClientBook = async (date, time) => {
                 if (!user || !userProfile) return;
                 if (bookedSlots.some(s => s.date === date && s.time === time)) {
                     await showAlert('Это время уже занято. Выберите другое.');
                     return;
                 }
-                const norm = normalizePhone(userProfile.phone);
-                const client = await ensureClientInDb(norm, userProfile.firstName + ' ' + userProfile.lastName, user.uid);
-                if (!client) {
-                    await showAlert('Не удалось создать запись. Попробуйте позже.');
-                    return;
+                try {
+                    const norm = normalizePhone(userProfile.phone);
+                    const client = await ensureClientInDb(norm, userProfile.firstName + ' ' + userProfile.lastName, user.uid);
+                    if (!client) {
+                        await showAlert('Не удалось создать запись. Попробуйте позже.');
+                        return;
+                    }
+                    const id = Date.now();
+                    const record = {
+                        id, type: 'appointment', date, time,
+                        clientName: getClientAdminName(client),
+                        phone: norm,
+                        clientId: client.id,
+                        bookedByUid: user.uid,
+                        isSelfBooked: true,
+                        isNewFromClient: true,
+                        service: 'Онлайн-запись',
+                        price: '',
+                        archived: false
+                    };
+                    await db.runTransaction(async (tx) => {
+                        const slot = await readSlot(tx, date, time);
+                        if (slot.recordId !== null) throw slotTakenError();
+                        tx.set(recordsRef().doc(String(id)), record);
+                        claimSlot(tx, slot, record);
+                    });
+                } catch (e) {
+                    // Правила базы могут отклонить запись раньше, чем транзакция увидит занятый слот
+                    const slot = await bookedSlotsRef().doc(slotKey(date, time)).get().catch(() => null);
+                    await showSaveError(slot && slot.exists ? slotTakenError() : e, date, time);
                 }
-                const id = Date.now();
-                const record = {
-                    id, type: 'appointment', date, time,
-                    clientName: getClientAdminName(client),
-                    phone: norm,
-                    clientId: client.id,
-                    bookedByUid: user.uid,
-                    isSelfBooked: true,
-                    isNewFromClient: true,
-                    service: 'Онлайн-запись',
-                    price: '',
-                    archived: false
-                };
-                await recordsRef().doc(String(id)).set(record);
-                await syncBookedSlot(id, date, time, user.uid);
             };
 
             const handleSaveRecord = async (recordData) => {
@@ -1661,14 +1743,33 @@
                 const data = { ...recordData, id };
                 const old = editingRecord;
 
-                await recordsRef().doc(String(id)).set(data);
-                if (!isNote(data)) {
-                    if (old && old.date && old.time && !old.customTime) {
-                        await removeBookedSlot(old.date, old.time);
-                    }
-                    if (data.date && data.time && !data.customTime) {
-                        await syncBookedSlot(id, data.date, data.time, data.bookedByUid || null);
-                    }
+                if (!isNote(data) && (!data.date || !data.time)) {
+                    await showAlert('Выберите дату и время.');
+                    return;
+                }
+                const active = isActiveAppointment(data);
+                const moved = !old || !isSameSlot(old, data);
+
+                if (savingRecordRef.current) return;
+                savingRecordRef.current = true;
+                try {
+                    await db.runTransaction(async (tx) => {
+                        const slot = active ? await readSlot(tx, data.date, data.time) : null;
+                        const holder = slot ? await readSlotHolder(tx, slot, data) : null;
+                        const oldSlot = old && moved && !isNote(old) && old.date && old.time ? await readSlot(tx, old.date, old.time) : null;
+                        if (active && moved) {
+                            const other = holder || records.find(r => r.id !== id && isActiveAppointment(r) && isSameSlot(r, data));
+                            if (other) throw slotTakenError(other);
+                        }
+                        tx.set(recordsRef().doc(String(id)), data);
+                        if (slot && !holder) claimSlot(tx, slot, data);
+                        if (oldSlot) releaseSlot(tx, oldSlot, old, records);
+                    });
+                } catch (e) {
+                    await showSaveError(e, data.date, data.time);
+                    return;
+                } finally {
+                    savingRecordRef.current = false;
                 }
 
                 if (!isNote(data) && data.clientName && !data.isSelfBooked) {
@@ -1694,7 +1795,20 @@
 
             const handleRestoreRecord = async (id) => {
                 if (!user || !isAdmin) return;
-                await recordsRef().doc(String(id)).update({ archived: false });
+                const rec = records.find(r => r.id === id);
+                if (!rec) return;
+                const restored = { ...rec, archived: false };
+                try {
+                    await db.runTransaction(async (tx) => {
+                        const slot = isActiveAppointment(restored) ? await readSlot(tx, rec.date, rec.time) : null;
+                        const holder = slot ? await readSlotHolder(tx, slot, restored) : null;
+                        if (holder) throw slotTakenError(holder);
+                        tx.update(recordsRef().doc(String(id)), { archived: false });
+                        if (slot) claimSlot(tx, slot, restored);
+                    });
+                } catch (e) {
+                    await showSaveError(e, rec.date, rec.time);
+                }
             };
 
             const handleAcknowledgeRecord = async (id) => {
@@ -1707,8 +1821,16 @@
                 const ok = await confirm('Удалить запись?', { title: 'Удаление записи', confirmLabel: 'Удалить', danger: true });
                 if (!ok) return;
                 const rec = records.find(r => r.id === id);
-                await recordsRef().doc(String(id)).delete();
-                if (rec && rec.date && rec.time && !rec.customTime) await removeBookedSlot(rec.date, rec.time);
+                try {
+                    await db.runTransaction(async (tx) => {
+                        const slot = rec && !isNote(rec) && rec.date && rec.time ? await readSlot(tx, rec.date, rec.time) : null;
+                        tx.delete(recordsRef().doc(String(id)));
+                        if (slot) releaseSlot(tx, slot, rec, records);
+                    });
+                } catch (e) {
+                    console.error(e);
+                    await showAlert('Не удалось удалить запись. Проверьте интернет и попробуйте ещё раз.');
+                }
             };
 
             const handleSaveClient = async (updatedClient) => {
@@ -2086,6 +2208,7 @@
                                                         record={record}
                                                         clients={clients}
                                                         isArchiveView={scheduleMode === 'archive'}
+                                                        isDoubleBooked={isActiveAppointment(record) && doubleBookedKeys.has(slotKey(record.date, record.time))}
                                                         onEdit={() => { setEditingRecord(record); setIsModalOpen(true); }} 
                                                         onDelete={handleDeleteRecord}
                                                         onArchive={handleArchiveRecord}
