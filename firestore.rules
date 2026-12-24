@@ -26,6 +26,17 @@ service cloud.firestore {
       return !exists(slot) && getAfter(slot).data.recordId == record.id;
     }
 
+    function isOwnNewBooking(entry) {
+      let path = /databases/$(database)/documents/records/$(string(entry.recordId));
+      let record = getAfter(path).data;
+      return entry.action == 'create'
+        && !exists(path)
+        && record.bookedByUid == request.auth.uid
+        && record.date == entry.date
+        && record.time == entry.time
+        && record.clientName == entry.clientName;
+    }
+
     match /allowedUsers/{email} {
       allow read: if isSignedIn() && userEmail() == email;
       allow write: if false;
@@ -55,7 +66,9 @@ service cloud.firestore {
     }
 
     match /phoneLookup/{phone} {
-      allow read: if isSignedIn();
+      // Клиент может проверить один известный номер, выгрузить весь список — только админ
+      allow get: if isSignedIn();
+      allow list: if isAdmin();
       allow create: if isSignedIn();
       allow update, delete: if isAdmin();
     }
@@ -72,17 +85,25 @@ service cloud.firestore {
         || (isSignedIn()
           && resource.data.bookedByUid == request.auth.uid
           && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['id', 'type', 'date', 'time', 'archived', 'bookedByUid', 'isSelfBooked']));
-      allow delete: if isAdmin()
-        || (isSignedIn() && resource.data.bookedByUid == request.auth.uid);
+      allow delete: if isAdmin();
     }
 
     match /bookedSlots/{slotId} {
       allow read: if isSignedIn();
       allow create: if isAdmin()
         || (isSignedIn() && request.resource.data.bookedByUid == request.auth.uid);
-      allow update: if isAdmin();
-      allow delete: if isAdmin()
-        || (isSignedIn() && resource.data.bookedByUid == request.auth.uid);
+      allow update, delete: if isAdmin();
+    }
+
+    // Журнал: только добавление, менять и удалять строки не может никто
+    match /auditLog/{entryId} {
+      allow read: if isAdmin();
+      allow create: if isSignedIn()
+        && request.resource.data.byUid == request.auth.uid
+        && request.resource.data.at == request.time
+        && ((isAdmin() && request.resource.data.byRole == 'admin')
+          || (request.resource.data.byRole == 'client' && isOwnNewBooking(request.resource.data)));
+      allow update, delete: if false;
     }
 
     // Старые данные — только админ может читать/мигрировать
