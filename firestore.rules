@@ -20,6 +20,12 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
+    // Запись клиента сохраняется только вместе со слотом, который был свободен
+    function ownsSlotAfter(record) {
+      let slot = /databases/$(database)/documents/bookedSlots/$(record.date + '_' + record.time.replace(':', '-'));
+      return !exists(slot) && getAfter(slot).data.recordId == record.id;
+    }
+
     match /allowedUsers/{email} {
       allow read: if isSignedIn() && userEmail() == email;
       allow write: if false;
@@ -60,15 +66,22 @@ service cloud.firestore {
       allow create: if isAdmin()
         || (isSignedIn()
           && request.resource.data.bookedByUid == request.auth.uid
-          && request.resource.data.isSelfBooked == true);
-      allow update, delete: if isAdmin()
+          && request.resource.data.isSelfBooked == true
+          && ownsSlotAfter(request.resource.data));
+      allow update: if isAdmin()
+        || (isSignedIn()
+          && resource.data.bookedByUid == request.auth.uid
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['id', 'type', 'date', 'time', 'archived', 'bookedByUid', 'isSelfBooked']));
+      allow delete: if isAdmin()
         || (isSignedIn() && resource.data.bookedByUid == request.auth.uid);
     }
 
     match /bookedSlots/{slotId} {
       allow read: if isSignedIn();
-      allow create: if isSignedIn();
-      allow update, delete: if isAdmin()
+      allow create: if isAdmin()
+        || (isSignedIn() && request.resource.data.bookedByUid == request.auth.uid);
+      allow update: if isAdmin();
+      allow delete: if isAdmin()
         || (isSignedIn() && resource.data.bookedByUid == request.auth.uid);
     }
 
