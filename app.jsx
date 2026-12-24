@@ -1174,6 +1174,7 @@
         const ClientBookingApp = ({ profile, bookingWindow, bookedSlots, myRecords, onBook, onSignOut, themeMode, effectiveTheme, onThemeToggle, confirm }) => {
             const [selectedDate, setSelectedDate] = useState('');
             const [selectedTime, setSelectedTime] = useState('');
+            const [saving, setSaving] = useState(false);
 
             const upcomingBooking = useMemo(() => {
                 return myRecords
@@ -1209,10 +1210,17 @@
                     { title: 'Подтверждение записи', confirmLabel: 'Записаться' }
                 );
                 if (!ok) return;
-                onBook(selectedDate, selectedTime);
-                setSelectedDate('');
-                setSelectedTime('');
+                setSaving(true);
+                const saved = await onBook(selectedDate, selectedTime).catch(() => false);
+                setSaving(false);
+                if (saved) {
+                    setSelectedDate('');
+                    setSelectedTime('');
+                }
             };
+
+            const freeDays = availableDays.map(date => ({ date, slots: slotsForDay(date) })).filter(d => d.slots.length);
+            const isSelectionFree = freeDays.some(d => d.date === selectedDate && d.slots.includes(selectedTime));
 
             return (
                 <div className="max-w-md mx-auto min-h-screen flex flex-col relative pt-8 px-4 pb-28">
@@ -1246,11 +1254,14 @@
                         <div className="text-center py-16 glass-panel rounded-3xl mx-2 text-stone-500">Окно записи пока закрыто</div>
                     ) : upcomingBooking ? (
                         <div className="text-center py-10 px-6 glass-panel rounded-3xl mx-2 text-stone-500 text-sm">У вас уже есть запись. Дождитесь визита или свяжитесь с мастером.</div>
+                    ) : !freeDays.length && !saving ? (
+                        <div className="text-center py-16 px-6 glass-panel rounded-3xl mx-2">
+                            <div className="text-lg font-bold text-stone-700 dark:text-stone-200 mb-2">Свободного времени пока нет</div>
+                            <div className="text-sm text-stone-500 dark:text-stone-400">Загляните позже или свяжитесь с мастером.</div>
+                        </div>
                     ) : (
                         <div className="space-y-6 px-2 flex-1">
-                            {availableDays.map(date => {
-                                const slots = slotsForDay(date);
-                                if (!slots.length) return null;
+                            {freeDays.map(({ date, slots }) => {
                                 return (
                                     <div key={date}>
                                         <div className="text-sm font-semibold text-stone-700 dark:text-stone-300 mb-2 capitalize">{formatDate(date)}</div>
@@ -1258,6 +1269,7 @@
                                             {slots.map(time => (
                                                 <button
                                                     key={time}
+                                                    disabled={saving}
                                                     onClick={() => { setSelectedDate(date); setSelectedTime(time); }}
                                                     className={`px-4 py-2.5 rounded-xl text-sm font-medium border transition-all ${selectedDate === date && selectedTime === time ? 'bg-bronze text-white border-bronze dark:bg-gold/20 dark:text-gold dark:border-gold/40' : 'bg-white/70 border-nude/60 text-stone-700 dark:bg-stonepanel dark:border-gold/10 dark:text-stone-200'}`}
                                                 >
@@ -1271,11 +1283,11 @@
                         </div>
                     )}
 
-                    {selectedDate && selectedTime && !upcomingBooking && (
+                    {(saving || isSelectionFree) && !upcomingBooking && (
                         <div className="fixed bottom-0 left-0 right-0 p-4 glass-nav pb-safe z-40">
                             <div className="max-w-md mx-auto">
-                                <button onClick={handleBook} className="w-full bg-bronze dark:bg-gradient-to-r dark:from-gold dark:to-golddark text-white dark:text-stone-900 font-bold py-4 rounded-2xl shadow-lg">
-                                    Записаться · {selectedTime}
+                                <button onClick={handleBook} disabled={saving} className="w-full disabled:opacity-60 bg-bronze dark:bg-gradient-to-r dark:from-gold dark:to-golddark text-white dark:text-stone-900 font-bold py-4 rounded-2xl shadow-lg">
+                                    {saving ? 'Сохраняем…' : 'Записаться · ' + selectedTime}
                                 </button>
                             </div>
                         </div>
@@ -1796,21 +1808,21 @@
             };
 
             const handleClientBook = async (date, time) => {
-                if (!user || !userProfile) return;
+                if (!user || !userProfile) return false;
                 if (isPastSlot(date, time)) {
                     await showAlert('Это время уже прошло. Выберите другое.');
-                    return;
+                    return false;
                 }
                 if (bookedSlots.some(s => s.date === date && s.time === time)) {
                     await showAlert('Это время уже занято. Выберите другое.');
-                    return;
+                    return false;
                 }
                 try {
                     const norm = normalizePhone(userProfile.phone);
                     const client = await ensureClientInDb(norm, userProfile.firstName + ' ' + userProfile.lastName, user.uid);
                     if (!client) {
                         await showAlert('Не удалось создать запись. Попробуйте позже.');
-                        return;
+                        return false;
                     }
                     const id = Date.now();
                     const record = {
@@ -1832,10 +1844,13 @@
                         claimSlot(tx, slot, record);
                         writeAudit(tx, { uid: user.uid, name: userProfile.firstName + ' ' + userProfile.lastName, role: 'client' }, 'create', record);
                     });
+                    showAlert(formatDate(date) + ' в ' + time + '. Ждём вас!', { title: 'Вы записаны' });
+                    return true;
                 } catch (e) {
                     // Правила базы могут отклонить запись раньше, чем транзакция увидит занятый слот
                     const slot = await bookedSlotsRef().doc(slotKey(date, time)).get().catch(() => null);
                     await showSaveError(slot && slot.exists ? slotTakenError() : e, date, time);
+                    return false;
                 }
             };
 
