@@ -307,6 +307,7 @@
         const userProfileRef = (uid) => db.collection('userProfiles').doc(uid);
         const bookingWindowRef = () => db.collection('settings').doc('bookingWindow');
         const bookedSlotsRef = () => db.collection('bookedSlots');
+        const auditLogRef = () => db.collection('auditLog');
         const phoneLookupRef = (phone) => {
             const digits = normalizePhone(phone).replace(/\D/g, '');
             return db.collection('phoneLookup').doc(digits);
@@ -420,6 +421,25 @@
             else tx.delete(slot.ref);
         };
 
+        // Строка журнала. Пишется вместе с самой записью (tx — транзакция или batch).
+        const writeAudit = (tx, actor, action, record, before) => {
+            const pick = (r) => ({ clientName: r.clientName || '', date: r.date || '', time: r.time || '', service: r.service || '', price: String(r.price || '') });
+            tx.set(auditLogRef().doc(), {
+                at: firebase.firestore.FieldValue.serverTimestamp(),
+                action,
+                recordId: record.id,
+                byUid: actor.uid,
+                byName: actor.name || '',
+                byRole: actor.role,
+                ...pick(record),
+                before: before ? pick(before) : null
+            });
+        };
+
+        const AUDIT_FIELDS = ['clientName', 'date', 'time', 'service', 'price'];
+
+        const isRecordChanged = (a, b) => AUDIT_FIELDS.some(f => String(a[f] || '') !== String(b[f] || ''));
+
         const LoginScreen = ({ onSignIn, error, loading }) => (
             <div className="auth-screen">
                 <div className="glass-panel w-full max-w-sm rounded-3xl p-8 text-center shadow-2xl">
@@ -466,7 +486,26 @@
             return date.toLocaleDateString('ru-RU', options);
         };
 
-        const todayString = new Date().toISOString().split('T')[0];
+        const pad2 = (n) => String(n).padStart(2, '0');
+
+        // Дата и время по часам телефона, а не по Гринвичу
+        const getLocalDate = () => {
+            const d = new Date();
+            return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+        };
+
+        const getLocalTime = () => {
+            const d = new Date();
+            return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+        };
+
+        // Обновляется в App, пока приложение открыто
+        let todayString = getLocalDate();
+
+        const isPastSlot = (date, time) => {
+            const today = getLocalDate();
+            return date < today || (date === today && time <= getLocalTime());
+        };
 
         const isBookingWindowActive = (window) => {
             if (!window || !window.isOpen) return false;
@@ -741,7 +780,7 @@
                 if (!isBookingWindowActive(bookingWindow)) return [];
                 return getDaysInRange(bookingWindow.startDate, bookingWindow.endDate, bookingWindow.excludedDates)
                     .filter(d => d >= todayString);
-            }, [bookingWindow]);
+            }, [bookingWindow, todayString]);
 
             const availableTimesForDate = (date) => {
                 if (!isBookingWindowActive(bookingWindow) || !date) return [];
@@ -1140,7 +1179,7 @@
                 return myRecords
                     .filter(r => !r.archived && r.type !== 'note' && r.date >= todayString)
                     .sort((a, b) => a.date !== b.date ? a.date.localeCompare(b.date) : a.time.localeCompare(b.time))[0];
-            }, [myRecords]);
+            }, [myRecords, todayString]);
 
             const daysSinceVisit = useMemo(() => {
                 const past = myRecords.filter(r => r.type !== 'note' && r.date < todayString);
@@ -1148,19 +1187,19 @@
                 const last = past.sort((a, b) => b.date.localeCompare(a.date))[0];
                 const diff = Math.floor((new Date(todayString) - new Date(last.date)) / (86400000));
                 return diff;
-            }, [myRecords]);
+            }, [myRecords, todayString]);
 
             const availableDays = useMemo(() => {
                 if (!isBookingWindowActive(bookingWindow)) return [];
                 return getDaysInRange(bookingWindow.startDate, bookingWindow.endDate, bookingWindow.excludedDates)
                     .filter(d => d >= todayString);
-            }, [bookingWindow]);
+            }, [bookingWindow, todayString]);
 
             const takenSet = useMemo(() => new Set(bookedSlots.map(s => slotKey(s.date, s.time))), [bookedSlots]);
 
             const slotsForDay = (date) => {
                 if (!bookingWindow) return [];
-                return (bookingWindow.enabledSlots || []).filter(t => !takenSet.has(slotKey(date, t)));
+                return (bookingWindow.enabledSlots || []).filter(t => !takenSet.has(slotKey(date, t)) && !isPastSlot(date, t));
             };
 
             const handleBook = async () => {
@@ -1241,6 +1280,50 @@
                             </div>
                         </div>
                     )}
+                </div>
+            );
+        };
+
+        const AUDIT_LABELS = {
+            create: 'Создана запись', move: 'Перенесена запись', edit: 'Изменена запись',
+            archive: 'Отправлена в архив', restore: 'Возвращена из архива', delete: 'Удалена запись'
+        };
+
+        const JournalScreen = ({ onBack }) => {
+            const [entries, setEntries] = useState(null);
+            const [error, setError] = useState('');
+
+            useEffect(() => auditLogRef().orderBy('at', 'desc').limit(200).onSnapshot(
+                s => setEntries(s.docs.map(d => ({ key: d.id, ...d.data({ serverTimestamps: 'estimate' }) }))),
+                e => { console.error(e); setError('Не удалось загрузить журнал.'); }
+            ), []);
+
+            const describe = (r) => [r.clientName, formatDate(r.date) + ' ' + r.time, r.service, r.price && r.price + ' ₸'].filter(Boolean).join(' · ');
+
+            return (
+                <div className="max-w-md mx-auto min-h-screen pt-8 px-4 pb-8">
+                    <div className="flex items-center gap-3 mb-6">
+                        <button onClick={onBack} className="p-2 rounded-xl glass-panel"><Icons.Undo /></button>
+                        <h1 className="text-xl font-bold text-stone-800 dark:text-stone-100">Журнал</h1>
+                    </div>
+                    {error && <p className="text-red-500 text-sm mb-4">{error}</p>}
+                    {!error && !entries && <p className="text-stone-500 text-sm">Загрузка...</p>}
+                    {entries && !entries.length && (
+                        <p className="text-stone-500 dark:text-stone-400 text-sm">Пока пусто. Здесь появятся новые действия с записями.</p>
+                    )}
+                    {(entries || []).map(e => (
+                        <div key={e.key} className="glass-panel rounded-2xl p-4 mb-3">
+                            <div className="flex justify-between gap-2">
+                                <span className={`text-sm font-bold ${e.action === 'delete' ? 'text-red-600 dark:text-red-400' : 'text-bronze dark:text-gold'}`}>{AUDIT_LABELS[e.action] || e.action}</span>
+                                <span className="text-xs text-stone-500 dark:text-stone-400 shrink-0">
+                                    {e.at ? e.at.toDate().toLocaleString('ru-RU', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : ''}
+                                </span>
+                            </div>
+                            <div className="text-sm text-stone-800 dark:text-stone-100 mt-1">{describe(e)}</div>
+                            {e.before && <div className="text-xs text-stone-500 dark:text-stone-400 mt-1">Было: {describe(e.before)}</div>}
+                            <div className="text-xs text-stone-500 dark:text-stone-400 mt-1">{e.byRole === 'client' ? 'Клиентка' : 'Мастер'}: {e.byName}</div>
+                        </div>
+                    ))}
                 </div>
             );
         };
@@ -1444,6 +1527,20 @@
             const [bookedSlots, setBookedSlots] = useState([]);
             const [bookedSlotsReady, setBookedSlotsReady] = useState(false);
             const savingRecordRef = React.useRef(false);
+            const [, setClock] = useState('');
+
+            useEffect(() => {
+                const tick = () => {
+                    todayString = getLocalDate();
+                    setClock(todayString + ' ' + getLocalTime());
+                };
+                const timer = setInterval(tick, 30000);
+                document.addEventListener('visibilitychange', tick);
+                return () => {
+                    clearInterval(timer);
+                    document.removeEventListener('visibilitychange', tick);
+                };
+            }, []);
             const [myRecords, setMyRecords] = useState([]);
 
             const [activeTab, setActiveTab] = useState('schedule');
@@ -1613,7 +1710,7 @@
                 if (bookingWindow.endDate && bookingWindow.endDate < todayString) {
                     bookingWindowRef().update({ isOpen: false, closedAt: Date.now(), closedReason: 'expired' }).catch(console.error);
                 }
-            }, [isAdmin, bookingWindow]);
+            }, [isAdmin, bookingWindow, todayString]);
 
             // Старые записи с «Нестандартным временем» не занимали слот — занимаем его сейчас.
             useEffect(() => {
@@ -1628,7 +1725,7 @@
                         claimSlot(tx, slot, current);
                     }).catch(console.error);
                 });
-            }, [isAdmin, bookedSlotsReady, bookedSlots, records]);
+            }, [isAdmin, bookedSlotsReady, bookedSlots, records, todayString]);
 
             const doubleBookedKeys = useMemo(() => {
                 const seen = new Set();
@@ -1639,7 +1736,7 @@
                     seen.add(key);
                 });
                 return doubles;
-            }, [records]);
+            }, [records, todayString]);
 
             const handleGoogleSignIn = async () => {
                 setSignInLoading(true);
@@ -1700,6 +1797,10 @@
 
             const handleClientBook = async (date, time) => {
                 if (!user || !userProfile) return;
+                if (isPastSlot(date, time)) {
+                    await showAlert('Это время уже прошло. Выберите другое.');
+                    return;
+                }
                 if (bookedSlots.some(s => s.date === date && s.time === time)) {
                     await showAlert('Это время уже занято. Выберите другое.');
                     return;
@@ -1729,6 +1830,7 @@
                         if (slot.recordId !== null) throw slotTakenError();
                         tx.set(recordsRef().doc(String(id)), record);
                         claimSlot(tx, slot, record);
+                        writeAudit(tx, { uid: user.uid, name: userProfile.firstName + ' ' + userProfile.lastName, role: 'client' }, 'create', record);
                     });
                 } catch (e) {
                     // Правила базы могут отклонить запись раньше, чем транзакция увидит занятый слот
@@ -1736,6 +1838,8 @@
                     await showSaveError(slot && slot.exists ? slotTakenError() : e, date, time);
                 }
             };
+
+            const adminActor = () => ({ uid: user.uid, name: user.displayName || user.email || '', role: 'admin' });
 
             const handleSaveRecord = async (recordData) => {
                 if (!user || !isAdmin) return;
@@ -1764,6 +1868,10 @@
                         tx.set(recordsRef().doc(String(id)), data);
                         if (slot && !holder) claimSlot(tx, slot, data);
                         if (oldSlot) releaseSlot(tx, oldSlot, old, records);
+                        if (!isNote(data)) {
+                            if (!old) writeAudit(tx, adminActor(), 'create', data);
+                            else if (isRecordChanged(old, data)) writeAudit(tx, adminActor(), moved ? 'move' : 'edit', data, old);
+                        }
                     });
                 } catch (e) {
                     await showSaveError(e, data.date, data.time);
@@ -1790,7 +1898,11 @@
 
             const handleArchiveRecord = async (id) => {
                 if (!user || !isAdmin) return;
-                await recordsRef().doc(String(id)).update({ archived: true });
+                const rec = records.find(r => r.id === id);
+                const batch = db.batch();
+                batch.update(recordsRef().doc(String(id)), { archived: true });
+                if (rec && !isNote(rec)) writeAudit(batch, adminActor(), 'archive', rec);
+                await batch.commit();
             };
 
             const handleRestoreRecord = async (id) => {
@@ -1805,6 +1917,7 @@
                         if (holder) throw slotTakenError(holder);
                         tx.update(recordsRef().doc(String(id)), { archived: false });
                         if (slot) claimSlot(tx, slot, restored);
+                        if (!isNote(rec)) writeAudit(tx, adminActor(), 'restore', rec);
                     });
                 } catch (e) {
                     await showSaveError(e, rec.date, rec.time);
@@ -1826,6 +1939,7 @@
                         const slot = rec && !isNote(rec) && rec.date && rec.time ? await readSlot(tx, rec.date, rec.time) : null;
                         tx.delete(recordsRef().doc(String(id)));
                         if (slot) releaseSlot(tx, slot, rec, records);
+                        if (rec && !isNote(rec)) writeAudit(tx, adminActor(), 'delete', rec);
                     });
                 } catch (e) {
                     console.error(e);
@@ -1944,7 +2058,7 @@
                     acc[record.date].push(record);
                     return acc;
                 }, {});
-            }, [records, scheduleMode, scheduleSearch, selectedDate, clients]);
+            }, [records, scheduleMode, scheduleSearch, selectedDate, clients, todayString]);
 
             // Обработка базы клиентов
             const clientsWithStats = useMemo(() => {
@@ -1985,7 +2099,7 @@
                     if (b.daysSince === Infinity) return -1;
                     return b.daysSince - a.daysSince;
                 });
-            }, [clients, records, clientSearch]);
+            }, [clients, records, clientSearch, todayString]);
 
 
             if (authLoading || (user && !accessChecked)) {
@@ -2022,6 +2136,10 @@
                         {dialogLayer}
                     </React.Fragment>
                 );
+            }
+
+            if (adminView === 'journal') {
+                return <JournalScreen onBack={() => setAdminView('main')} />;
             }
 
             if (adminView === 'bookingWindow') {
@@ -2148,6 +2266,14 @@
                                 >
                                     <Icons.Calendar />
                                     <span>Окно</span>
+                                </button>
+                                <button
+                                    onClick={() => setAdminView('journal')}
+                                    className="h-[42px] px-3 rounded-xl border flex items-center justify-center gap-1.5 transition-all shadow-sm bg-white/70 border-nude/60 text-bronze hover:text-bronzedark dark:bg-stonepanel dark:border-gold/10 dark:text-gold dark:hover:text-white text-xs font-semibold"
+                                    title="Журнал действий"
+                                >
+                                    <Icons.Note />
+                                    <span>Журнал</span>
                                 </button>
                                 <button
                                     onClick={() => setIsContactImportOpen(true)}
